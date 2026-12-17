@@ -1,6 +1,12 @@
 #include "amis.h"
 #include "esphome/core/log.h"
+#include "esp_idf_version.h"
+
+#if ESP_IDF_VERSION_MAJOR >= 6
+#include "psa/crypto.h"
+#else
 #include "mbedtls/aes.h"
+#endif
 
 // ---------------------------------------------------------------------------
 // M-Bus data record decoding (EN 13757-3)
@@ -320,27 +326,126 @@ namespace esphome
     // AES-128-CBC (mbedtls). Returns false when decryption fails or the
     // plaintext does not start with the 0x2F 0x2F signature, which indicates
     // a wrong key or a corrupt frame.
+    
     bool amis::AMISComponent::decrypt_payload()
     {
+    #if ESP_IDF_VERSION_MAJOR >= 6
+
+      // Initialize PSA Crypto
+      psa_status_t status = psa_crypto_init();
+
+      if (status != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "PSA crypto initialization failed (%d)", (int) status);
+        return false;
+      }
+
+      // Configure AES-128-CBC decryption
+      psa_key_attributes_t attributes = PSA_KEY_ATTRIBUTES_INIT;
+
+      psa_set_key_type(&attributes, PSA_KEY_TYPE_AES);
+      psa_set_key_bits(&attributes, AES_KEY_BITS);
+      psa_set_key_usage_flags(&attributes, PSA_KEY_USAGE_DECRYPT);
+      psa_set_key_algorithm(&attributes, PSA_ALG_CBC_NO_PADDING);
+
+      psa_key_id_t key_id;
+
+      status = psa_import_key(
+          &attributes,
+          this->key,
+          AES_KEY_BITS / 8,
+          &key_id
+      );
+
+      psa_reset_key_attributes(&attributes);
+
+      if (status != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "PSA AES key import failed (%d)", (int) status);
+        return false;
+      }
+
+      // PSA CBC one-shot API expects IV prepended to ciphertext
+      uint8_t cipher_input[16 + ENCRYPTED_PAYLOAD_LEN];
+
+      memcpy(cipher_input, this->iv, 16);
+
+      memcpy(
+          cipher_input + 16,
+          this->receive_buffer + ENCRYPTED_PAYLOAD_OFFSET,
+          ENCRYPTED_PAYLOAD_LEN
+      );
+
+      size_t output_length = 0;
+
+      status = psa_cipher_decrypt(
+          key_id,
+          PSA_ALG_CBC_NO_PADDING,
+          cipher_input,
+          sizeof(cipher_input),
+          this->decode_buffer,
+          ENCRYPTED_PAYLOAD_LEN,
+          &output_length
+      );
+
+      psa_status_t destroy_status = psa_destroy_key(key_id);
+
+      if (status != PSA_SUCCESS) {
+        ESP_LOGE(TAG, "PSA AES decryption failed (%d)", (int) status);
+        return false;
+      }
+
+      if (destroy_status != PSA_SUCCESS) {
+        ESP_LOGW(TAG, "PSA AES key cleanup failed (%d)", (int) destroy_status);
+      }
+
+      if (output_length != ENCRYPTED_PAYLOAD_LEN) {
+        ESP_LOGE(TAG, "Unexpected AES output length: %u", (unsigned) output_length);
+        return false;
+      }
+
+    #else
+
+      // Original implementation for ESP-IDF 5.x
       mbedtls_aes_context ctx;
+
       mbedtls_aes_init(&ctx);
-      mbedtls_aes_setkey_dec(&ctx, this->key, AES_KEY_BITS);
-      int result = mbedtls_aes_crypt_cbc(&ctx, MBEDTLS_AES_DECRYPT, ENCRYPTED_PAYLOAD_LEN, this->iv,
-                                         this->receive_buffer + ENCRYPTED_PAYLOAD_OFFSET, this->decode_buffer);
+
+      int result = mbedtls_aes_setkey_dec(
+          &ctx,
+          this->key,
+          AES_KEY_BITS
+      );
+
+      if (result == 0) {
+        result = mbedtls_aes_crypt_cbc(
+            &ctx,
+            MBEDTLS_AES_DECRYPT,
+            ENCRYPTED_PAYLOAD_LEN,
+            this->iv,
+            this->receive_buffer + ENCRYPTED_PAYLOAD_OFFSET,
+            this->decode_buffer
+        );
+      }
+
       mbedtls_aes_free(&ctx);
 
-      if (result != 0)
-      {
+      if (result != 0) {
         ESP_LOGE(TAG, "AES decryption failed (%d)", result);
         return false;
       }
-      if (this->decode_buffer[0] != 0x2F || this->decode_buffer[1] != 0x2F)
-      {
+
+    #endif
+
+      // Verify decrypted M-Bus payload
+      if (this->decode_buffer[0] != 0x2F ||
+          this->decode_buffer[1] != 0x2F) {
+
         ESP_LOGW(TAG, "Decrypted payload failed the 0x2F 0x2F sanity check");
         return false;
       }
+
       return true;
     }
+
 
     // -----------------------------------------------------------------------
     // M-Bus data record decoding
